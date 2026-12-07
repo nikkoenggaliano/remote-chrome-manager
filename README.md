@@ -1,334 +1,147 @@
 # Chrome Fleet Control
 
-Chrome Fleet Control is a dashboard for managing multiple Chrome or Chromium instances through the Chrome DevTools Protocol (CDP). It supports isolated profiles, optional port forwarding, per-instance logs, tab control, and an optional REST API.
+Run a fleet of Chrome or Chromium instances on one machine and drive them from a
+browser: isolated profiles, a live view you can click and type into, and the
+DevTools panels you already use — Network, Console, Storage — over the wire.
+Everything the dashboard does, a key-protected REST API does too.
 
-## Features
+![Dashboard with three instances](docs/img/dashboard.webp)
 
-- Create, edit, and delete local or external browser instances
-- Start, stop, and inspect instances from the web UI
-- Per-instance cards show live **uptime** (how long it has been running) and **open tab count**
-- Bulk **Start All / Stop All** and instant instance **search/filter**
-- Keep separate browser profiles per instance
-- Import a session from **files or a pasted blob**: cookie exports, `localStorage` dumps,
-  or a mix, with the target site worked out for you
-- Port forwarding through `socat`, switchable per instance from the Edit dialog while it is stopped
-- Per-instance launch mode selector with `GUI`, `Headless via Xvfb`, and `Native Chrome Headless`
-- **Per-instance Chrome switches** (`--proxy-server`, `--proxy-bypass-list`, `--lang`, anything else),
-  set from the dashboard or the API; quotes are handled, and switches the server manages are refused
-- Smooth, low-latency **live tab control**: continuous flicker-free streaming from 10 fps
-  up to Max, full mouse (click, drag, scroll, right-click) and **keyboard** input (typing,
-  special keys, and Ctrl/Cmd shortcuts)
-- **The live view fills the panel.** A managed browser's window is 1920x1080 whatever
-  shape your panel is, so a frame scaled to its width used to stop a third of the way
-  short of the bottom and leave a black band. The page is now given the panel's shape
-  instead — only its height, so the site still lays out at its real width — and it is
-  re-fitted when a drawer opens or the window is resized. The tab gets its own shape
-  back when you close the control view
-- Tab toolbar with **back / forward / reload**, and an address bar that follows the page
-  wherever it navigates itself
-- **Web / Mobile preview** per tab: viewport, user agent, Client Hints and touch are set
-  together from a device preset, so a site serves its real mobile build rather than its
-  desktop one squeezed into a narrow window
-- **Network panel** per tab, like a browser's own: requests as they happen, with status,
-  type, size and timing, and filters. Clicking a row opens it in a popup carrying the
-  request and response headers (`set-cookie` included), the payload and the response body,
-  with next/previous buttons (or the arrow keys) to walk the list, a copy button on the
-  payload and on the response body (plus copy-as-curl in the header), and Escape or the
-  X to close
-- **Console panel** per tab, like a browser's own: what the page logs with its objects
-  described rather than printed as `[object Object]`, uncaught exceptions with their stacks,
-  and the warnings the browser itself raises (CSP, blocked content, deprecations) which never
-  go through `console` at all. Filter by level or by text, copy a line with its stack or the
-  whole transcript, and **type at the prompt** to run an expression in the page — with the
-  DevTools command line API (`$`, `$$`, `$0`, `copy`), `let` re-declarable as in a real
-  console, promises awaited, and history on the up arrow. Attaching replays what Chrome had
-  already buffered, so the panel opens with the page's history rather than with nothing
-- **Storage panel** per tab, the browser's Application panel over the wire: `localStorage`,
-  `sessionStorage` and cookies for the origin the tab is on, read from the browser side so
-  the page cannot hide anything and `httpOnly` cookie values are visible. Click a row to open
-  the value in an editor with room to read it, re-indent JSON before saving, add or delete an
-  item, or empty an area behind a confirmation that names what it is about to remove
-- **Copy and paste across the wire**: Ctrl+C takes the page's selection to your clipboard
-  and Ctrl+V types yours into the page, with a fallback box for the plain-HTTP LAN case
-  where browsers refuse clipboard access
-- **Inspect loaded HTML** per tab: view, copy, or download the DOM *after* JavaScript has
-  run — not the raw server response
-- Run JavaScript in any tab and get the result back as JSON
-- Export a page to **PDF**, or the viewport to JPEG
-- Persistent CDP connections per tab keep interactive control fast
-- Import cookies into a running browser instance through CDP from Netscape or JSON exports,
-  and export the profile's cookies back out
-- Closing the last tab never stops an instance — a replacement blank tab is opened first
-- Server dashboard for CPU, memory, disk, uptime, and network interfaces
-- Basic Auth for the UI and legacy `/api/*` endpoints
-- **CDP reverse proxy**: attach Puppeteer or Playwright to any instance through the
-  API key instead of exposing its unauthenticated DevTools port
-- Optional API key protected REST API under `/rest/*`, toggled from the dashboard at runtime
-  (no restart) — see [docs/REST-API.md](docs/REST-API.md)
-- `run.sh` auto-creates `.env` from `.env.example` on first launch and enables WebGL-friendly Chrome flags by default
-
-## Requirements
-
-- Node.js and npm
-- Google Chrome, Chromium, or Chrome for Testing
-- `socat`
-- `lsof`
-- `wget` and `unzip` if you want to download a portable browser binary
-- `screen` if you want `RUN_IN_SCREEN=true`
-- `Xvfb` if you run Linux in a headless display setup
-
-## Browser Installation
-
-### Recommended: auto-detect OS and architecture, then download official Chrome for Testing with `wget`
-
-This example detects the current OS and CPU architecture, resolves the matching official Chrome for Testing download, and extracts it into the project directory.
-
-If the extracted folder matches one of the app's built-in browser search paths, the app can auto-detect it without additional config.
-
-```bash
-PROJECT_DIR="$(pwd)"
-
-case "$(uname -s):$(uname -m)" in
-  Linux:x86_64|Linux:amd64)
-    CFT_PLATFORM="linux64"
-    CFT_DIR="chrome-linux64"
-    CHROME_BIN_PATH="$PROJECT_DIR/chrome-linux64/chrome"
-    ;;
-  Darwin:arm64|Darwin:aarch64)
-    CFT_PLATFORM="mac-arm64"
-    CFT_DIR="chrome-mac-arm64"
-    CHROME_BIN_PATH="$PROJECT_DIR/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"
-    ;;
-  Darwin:x86_64)
-    CFT_PLATFORM="mac-x64"
-    CFT_DIR="chrome-mac-x64"
-    CHROME_BIN_PATH="$PROJECT_DIR/chrome-mac-x64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"
-    ;;
-  MINGW*:x86_64|MSYS_NT*:x86_64|CYGWIN*:x86_64)
-    CFT_PLATFORM="win64"
-    CFT_DIR="chrome-win64"
-    CHROME_BIN_PATH="$PROJECT_DIR/chrome-win64/chrome.exe"
-    ;;
-  MINGW*:i686|MSYS_NT*:i686|CYGWIN*:i686)
-    CFT_PLATFORM="win32"
-    CFT_DIR="chrome-win32"
-    CHROME_BIN_PATH="$PROJECT_DIR/chrome-win32/chrome.exe"
-    ;;
-  *)
-    echo "Unsupported OS/arch: $(uname -s) $(uname -m)" >&2
-    exit 1
-    ;;
-esac
-
-CFT_JSON="https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json"
-CFT_URL="$(wget -qO- "$CFT_JSON" | node -e 'const fs = require("fs"); const data = JSON.parse(fs.readFileSync(0, "utf8")); const platform = process.argv[1]; const item = data.channels.Stable.downloads.chrome.find((entry) => entry.platform === platform); if (!item) { console.error(`No Chrome for Testing download found for ${platform}`); process.exit(1); } process.stdout.write(item.url);' "$CFT_PLATFORM")"
-ARCHIVE_PATH="/tmp/$(basename "$CFT_URL")"
-
-wget -O "$ARCHIVE_PATH" "$CFT_URL"
-rm -rf "$PROJECT_DIR/$CFT_DIR"
-unzip -q "$ARCHIVE_PATH" -d "$PROJECT_DIR"
-
-echo "Downloaded platform: $CFT_PLATFORM"
-echo "Chrome binary: $CHROME_BIN_PATH"
-export CHROME_BIN="$CHROME_BIN_PATH"
-```
-
-Notes:
-
-- At the time of writing, the official stable Chrome for Testing JSON publishes `linux64`, `mac-arm64`, `mac-x64`, `win32`, and `win64`.
-- If your platform is not published in that list, use your own Chrome or Chromium binary and point `CHROME_BIN` to it.
-- On Linux and macOS, extracting into the project root matches the app's built-in browser auto-detection paths.
-
-### Alternative: Debian or Ubuntu x86_64 system package
-
-If you specifically want the system-wide Google Chrome `.deb` package:
-
-```bash
-wget -O /tmp/google-chrome-stable_current_amd64.deb https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
-sudo apt-get install -y /tmp/google-chrome-stable_current_amd64.deb
-```
-
-### Using your own Chromium or custom Chrome binary
-
-If you already have a browser binary, just point `CHROME_BIN` to it:
-
-```bash
-export CHROME_BIN="/absolute/path/to/chrome"
-```
-
-## Environment Preparation
-
-Run the preflight checker before starting the server:
-
-```bash
-./prep.sh
-```
-
-If you want the script to try installing dependencies that can be installed automatically:
-
-```bash
-./prep.sh AUTO_INSTALL=true
-```
-
-`prep.sh` will:
-
-- detect OS family and available package manager
-- check `node`, `npm`, browser availability, `socat`, `Xvfb`, `screen`, and `lsof`
-- run `npm install` when `node_modules` is missing
-
-## Running the Application
-
-Configuration is managed via a `.env` file. To get started, copy the example configuration:
-
-```bash
-cp .env.example .env
-```
-
-Edit the `.env` file to set your credentials (`CHROME_FLEET_USERNAME`, `CHROME_FLEET_PASSWORD`), `PORT`, the initial `REST_API` seed values, and background daemon settings (`RUN_IN_SCREEN`). You can also configure `POP_UP_REAL_BROWSER=true` to force a GUI launch instead of headless mode, point `CHROME_BIN` at a specific browser binary, and tune `SCREENSHOT_QUALITY` (10–100) for the live control stream. See `.env.example` for the full, documented list.
-
-If you run `./run.sh` without a `.env`, it copies `.env.example` to `.env` automatically and continues with the defaults (review the credentials before exposing the server).
-
-Once configured, simply run the launcher:
+## Run it
 
 ```bash
 ./run.sh
 ```
 
-Notes:
+The first run copies `.env.example` to `.env`, checks Node, a browser, `socat`
+and friends through `prep.sh`, installs dependencies, and serves the dashboard on
+**http://localhost:3000**.
 
-- Local instances now use `launch_mode`:
-  - `gui`
-  - `xvfb`
-  - `chrome_headless`
-- `GUI` mode needs a real desktop display on Linux.
-- `Headless via Xvfb` requires `Xvfb` and does not silently fall back to another mode.
-- Each instance keeps two logs in its profile directory: `manager.log` (why it
-  launched, why it stopped, what the health checks saw) and `chrome.log` (the
-  browser's own output). They used to share one file, and Chrome truncated the
-  manager's lines away on every start.
-- Chrome's verbose logging (`--v=1`) is off by default; it wrote roughly 1.5 GB
-  per hour per instance. Set `CHROME_MANAGER_VERBOSE_CHROME_LOG=1` to get it back.
-- Graphics flags are left to Chrome by default. It picks a real GPU where one exists
-  and SwiftShader where it does not, so WebGL works either way; measured at roughly
-  twice the capture rate of the SwiftShader stack that used to be forced.
-  `CHROME_MANAGER_ENABLE_WEBGL=1` restores that forced stack, `=0` passes `--disable-gpu`.
-- `REST_API` / `REST_API_KEY` only seed the REST settings on first run; afterwards the API is toggled from Configuration -> REST API. A toggle that is on with no key is treated as off.
-
-## Docker Deployment
-
-Run everything — the Node dashboard **and** a real browser — in one container.
-The image bundles Google's official **headless-shell Chromium** (multi-arch
-amd64 + arm64) plus every helper the app shells out to (`socat`, `Xvfb`,
-`lsof`), so the only host requirement is Docker.
+Set at least this in `.env` before anything else can reach it:
 
 ```bash
-./docker.sh          # build the image and start the dashboard (default action)
-./docker.sh logs     # follow logs
-./docker.sh down     # stop and remove
-./docker.sh help     # all commands
+CHROME_FLEET_USERNAME=admin      # dashboard login (Basic Auth)
+CHROME_FLEET_PASSWORD=change-me
+PORT=3000
+RUN_IN_SCREEN=false              # true: start detached, reattach with `screen -r $SESSION_NAME`
 ```
 
-`docker.sh` auto-detects your Docker flavour and works with the `docker compose`
-plugin, the legacy `docker-compose` binary, **or** plain `docker` (no Compose
-needed). It bootstraps `.env` from `.env.example`, creates `./data` for
-persistent profiles + database, and exposes the dashboard on `PORT` (default
-3000). Configuration is the same `.env` used by `run.sh`.
+That is the whole setup. `./docker.sh` runs the same thing in a container with a
+browser already inside. Browser binaries, every `.env` knob, Xvfb and air-gapped
+installs: **[docs/INSTALL.md](docs/INSTALL.md)**.
 
-### Offline / air-gapped install
+## What you get
 
-To run on a machine with no internet (or no build toolchain), export the image
-to the `deploy/` folder and copy that folder to the target host:
+### Live control of any tab
+
+![Live control of a tab](docs/img/live-control.webp)
+
+Continuous streaming from 10 fps up to Max, with full mouse (click, drag, scroll,
+right-click) and keyboard input, including Ctrl/Cmd shortcuts. The page is given
+the shape of the panel watching it, so no black band opens under it. Back,
+forward, reload, and an address bar that follows the page wherever it navigates
+itself.
+
+### Web and mobile preview
+
+![Mobile preview of the same tab](docs/img/device-preview.webp)
+
+One switch sets viewport, user agent, Client Hints and touch together from a
+device preset, so the site serves its real mobile build rather than its desktop
+one squeezed narrow.
+
+### Network panel
+
+![Network panel listing requests](docs/img/network.webp)
+
+Requests as they happen, with status, type, size, timing and filters.
+
+![One request, with headers and body](docs/img/network-request.webp)
+
+Click a row for the request and response headers (`set-cookie` included), the
+payload and the response body — copy buttons on both, copy-as-curl in the
+header, next/previous (or the arrow keys) to walk the list, Escape to close.
+
+### Console panel
+
+![Console panel with page logs and an expression](docs/img/console.webp)
+
+What the page logged, with its objects described rather than printed as
+`[object Object]`; uncaught exceptions with their stacks; and the warnings the
+browser itself raises (CSP, blocked content, deprecations) that never go through
+`console` at all. Type at the prompt to run an expression in the page, with the
+DevTools command line API (`$`, `$$`, `$0`, `copy`), promises awaited, and
+history on the up arrow.
+
+### Storage panel
+
+![Storage panel showing cookies and their flags](docs/img/storage.webp)
+
+`localStorage`, `sessionStorage` and cookies for the tab's origin, read from the
+browser side — so `httpOnly` cookie values are visible and a page cannot hide
+anything. Click a row to open the value in an editor, re-indent JSON, add or
+delete an item, or empty an area behind a confirmation that names it.
+
+### Carry a session between instances
+
+![Copy storage sheet](docs/img/session-copy.webp)
+
+Sign in once, copy `localStorage`, `sessionStorage` and the cookies together.
+
+![Paste storage sheet](docs/img/session-paste.webp)
+
+Paste them into the next instance instead of signing in again. Cookies keep the
+flags they were copied with, so an `httpOnly`, `Secure` session cookie arrives as
+one. The box says what it parsed before it writes anything, and says so plainly
+when the bundle came from a different origin than the tab is on.
+
+### Per-instance settings
+
+![Edit instance dialog](docs/img/edit-instance.webp)
+
+Launch mode (`GUI`, `Headless via Xvfb`, `Native Chrome Headless`), extra Chrome
+switches per instance (`--proxy-server`, `--lang`, anything else — quotes are
+handled, switches the server manages are refused), and `socat` port forwarding
+you can turn on and off while the instance is stopped.
+
+### REST API
+
+![The built-in API docs](docs/img/rest-docs.webp)
+
+Everything above over HTTP: instances, tabs, navigation, the loaded DOM,
+`evaluate`, screenshots, PDF, device emulation, network, console, storage,
+cookies, input, and a CDP reverse proxy so Puppeteer or Playwright can attach
+through the API key instead of an open DevTools port.
+
+Turn it on in **Configuration → REST API**, generate a key, and call it:
 
 ```bash
-./docker.sh export           # -> deploy/chrome-fleet-control-<arch>.tar.gz
-# copy the whole deploy/ folder to the offline machine, then there:
-cd deploy && ./load.sh       # imports the image and starts the dashboard
+curl -H "X-API-Key: $KEY" http://127.0.0.1:3000/rest/instances
 ```
 
-`deploy/` is a self-contained bundle (image tarball + `load.sh` +
-`docker-compose.yml` + `.env.example`); see `deploy/README.md`. The tarball is
-architecture-specific — build it on the same CPU architecture as the target
-(`arm64` vs `amd64`).
+Browsable contract with a **Try** button on every operation at `/rest/docs`,
+OpenAPI 3.1 at `/rest/openapi.json`, worked examples in
+**[docs/REST-API.md](docs/REST-API.md)**.
 
-Full functionality — instance spawning, tab navigation, CDP, cookie import, and
-**live screenshots / live-control** — is verified working in the container on
-both `amd64` (native Linux) and `arm64` (Apple Silicon via colima).
+## Also in the box
 
-> The CDP client used for live control was switched from `chrome-remote-interface`
-> to a small raw-WebSocket client (`lib/cdp-raw.js`): the former crashes modern
-> Chromium (150+) the moment a screenshot/input session is opened, while a raw
-> WebSocket carrying the identical CDP commands works reliably.
+- Import a session from **files or a pasted blob** — cookie exports,
+  `localStorage` dumps, or a mix, with the target site worked out for you
+- Export the profile's cookies back out, or import them into a running browser
+- **Inspect the loaded HTML**: the DOM after JavaScript has run, not the raw
+  server response — view, copy or download it
+- Export a page to **PDF**, or the viewport to JPEG
+- Copy and paste across the wire, with a fallback box for the plain-HTTP LAN case
+  where browsers refuse clipboard access
+- Bulk **Start All / Stop All**, instant search, live uptime and tab count per card
+- Per-instance logs (`manager.log` and the browser's own `chrome.log`)
+- Server page for CPU, memory, disk, uptime and network interfaces
+- Closing the last tab never stops an instance — a replacement blank tab opens first
 
 ## Authentication
 
-- The UI and legacy `/api/*` endpoints use Basic Auth with `USERNAME` and `PASSWORD`.
-- The REST API under `/rest/*` is enabled from the dashboard (Configuration -> REST API) and takes effect immediately, with no restart. While it is off, every `/rest/*` path answers 404.
-- The REST API accepts `X-API-Key: <key>` or `Authorization: Bearer <key>`.
-
-## REST API
-
-**Browsable contract, served by the app itself: `http://HOST:PORT/rest/docs`**
-(or `/api/docs` with your dashboard login). It renders from
-`GET /rest/openapi.json` — an OpenAPI 3.1 document you can import into Postman,
-Insomnia, or a client generator — and every operation has a **Try** button.
-
-**Prose guide with worked examples: [docs/REST-API.md](docs/REST-API.md).**
-
-Enable it in the dashboard under **Configuration -> REST API**, generate a key,
-and call it with `X-API-Key: <key>` (or `Authorization: Bearer <key>`) against
-`http://HOST:PORT/rest`.
-
-```bash
-BASE=http://127.0.0.1:3000/rest
-AUTH="X-API-Key: your-key-here"
-
-curl -H "$AUTH" $BASE/instances                      # list instances
-curl -X POST -H "$AUTH" $BASE/instances/1/start      # launch the browser
-curl -H "$AUTH" "$BASE/instances/1/tabs/$TAB/html?format=html" -o page.html
-```
-
-What it covers:
-
-| Area | Endpoints |
-|---|---|
-| Instances | list / read / create / update / delete, `start`, `stop`, `logs` |
-| Tabs | list, open, close, `navigate`, `reload`, `history/back`, `history/forward`, `activate` |
-| Page content | `html` (loaded DOM, `format=json\|html\|text`), `evaluate`, `screenshot`, `pdf`, `inspect` |
-| Device | `emulation` — read or set viewport, user agent, Client Hints and touch per tab |
-| Viewport | `viewport` — give the tab the shape of whatever is watching it, so a viewer has no empty band under the page |
-| Network | `network/start`, `network` (poll with `since_seq`), `network/:requestId` (headers + body), `network/stop` |
-| Console | `console/start`, `console` (poll with `since_seq`), `console/eval` (run an expression and keep it in the transcript), `console/stop` |
-| Storage | `storage` (localStorage, sessionStorage and cookies in one read), `POST storage` (write one item or cookie), `DELETE storage/:area` (`?key=` one, or `?clear=1` the area) |
-| Clipboard | `selection` (what the page has selected) and `paste` (into the focused element) |
-| Whole instance | `tabs/html` and `tabs/screenshot` capture every tab in one call |
-| Input | `input` — mouse, key, and text events |
-| Cookies | export (`GET /cookies`) and import (`POST /cookies/import`) |
-| CDP proxy | `instances/:id/cdp/*` plus WebSocket, for Puppeteer/Playwright |
-| Health | `healthz`, `server/stats`, `server/logs`, `config` |
-| Docs | `docs` (browsable page), `openapi.json` (the contract) |
-
-Two things worth knowing before you script against it:
-
-- **`GET /instances/:id/tabs/:tabId/html` returns the DOM the browser currently
-  holds** — after scripts have run — which is not what re-fetching the URL gives
-  you. `ready_state` in the response tells you whether the load had finished.
-- **`/instances/:id/cdp/*` proxies the raw DevTools endpoint**, so Puppeteer and
-  Playwright can drive a managed browser through the API key. The browser's own
-  CDP port has no authentication at all, so this is the safe way to expose it.
-- **Closing the last tab never stops an instance.** The API opens a replacement
-  blank tab first and returns it as `replacement`, because in `gui`/`xvfb` mode
-  closing the final tab would terminate the browser.
-- **`GET /instances/:id/tabs/:tabId/storage` reads the stores from the browser side**,
-  not by running script in the page, so a page that has replaced its own `localStorage`
-  cannot hide anything and `httpOnly` cookie values come back in full. Each area says
-  which way it was read. A tab on `about:blank` or a `data:` URL has an opaque origin and
-  therefore no storage at all: that answers `has_storage: false` rather than with empty
-  stores that look real.
-- **`POST /instances/:id/tabs/:tabId/console/eval` runs in the page's main world** with the
-  DevTools command line API available, and both the expression and its answer are appended
-  to that tab's transcript. Use `POST /tabs/:tabId/evaluate` instead when you want one value
-  and no transcript.
-- **`POST /instances/:id/tabs/:tabId/viewport` fits the page to whatever is showing it.**
-  Send `aspect` (the viewer's width over its height) and the tab is given that shape, so a
-  viewer has no empty band under the page. Only the height moves, so the site still lays
-  out at its real width. `aspect: null` hands the viewport back.
+The dashboard and the legacy `/api/*` endpoints use Basic Auth with
+`CHROME_FLEET_USERNAME` / `CHROME_FLEET_PASSWORD`. The REST API under `/rest/*`
+is off until you enable it in the dashboard, and then takes
+`X-API-Key: <key>` or `Authorization: Bearer <key>`. While it is off, every
+`/rest/*` path answers 404.
