@@ -818,6 +818,12 @@
                                                placeholder="Filter" style="max-width: 140px;" autocomplete="off">
                                         <span class="x-small text-theme-muted font-monospace text-truncate" id="storageOrigin"></span>
                                         <span class="d-flex gap-2 flex-shrink-0">
+                                            <span class="btn-group btn-group-sm" role="group" aria-label="Move a whole store">
+                                                <button class="btn btn-outline-info" id="btnStorageCopyAll"
+                                                        title="Copy whole stores, to carry a session to another instance"><i class="bi bi-box-arrow-up"></i> Copy all</button>
+                                                <button class="btn btn-outline-info" id="btnStoragePasteAll"
+                                                        title="Write stores copied from another instance into this tab"><i class="bi bi-box-arrow-in-down"></i> Paste all</button>
+                                            </span>
                                             <button class="btn btn-sm btn-outline-success" id="btnStorageAdd" title="Add an item"><i class="bi bi-plus-lg"></i> Add</button>
                                             <button class="btn btn-sm btn-outline-secondary" id="btnStorageRefresh" title="Read it again"><i class="bi bi-arrow-clockwise"></i></button>
                                             <button class="btn btn-sm btn-outline-danger" id="btnStorageClear" title="Empty this area"><i class="bi bi-trash"></i></button>
@@ -885,6 +891,62 @@
                     <span class="d-flex gap-2">
                         <button type="button" class="btn btn-sm btn-theme-secondary" id="btnStorageItemCancel">Cancel</button>
                         <button type="button" class="btn btn-sm btn-primary" id="btnStorageItemSave">Save</button>
+                    </span>
+                </div>
+            </div>
+        </div>
+
+
+        <!-- Carrying a store between instances --------------------------------
+             Signing in on one instance and then repeating it on five others is
+             the thing this avoids. One copy takes localStorage, sessionStorage
+             and the cookies together, because a session is all of them at once
+             and any one of them alone is not a session.
+
+             A child of #controlModal for the same reason as the others: the
+             open modal's focus trap would pull focus back out of a sheet that
+             sat outside it, which breaks both typing and copying. -->
+        <div id="storageTransferModal" class="net-modal d-none">
+            <div class="net-modal-backdrop" data-transfer-dismiss="1"></div>
+            <div class="net-modal-dialog storage-item-dialog" role="dialog" aria-modal="true" aria-labelledby="storageTransferTitle" tabindex="-1">
+                <div class="net-modal-header">
+                    <span class="badge bg-info flex-shrink-0" id="storageTransferBadge">copy</span>
+                    <div class="net-modal-head-main">
+                        <div class="net-modal-url text-truncate" id="storageTransferTitle">Copy storage</div>
+                        <div class="x-small text-theme-muted text-truncate font-monospace" id="storageTransferOrigin"></div>
+                    </div>
+                    <button type="button" class="btn btn-sm btn-outline-danger flex-shrink-0" id="btnStorageTransferClose" title="Close (Esc)" aria-label="Close"><i class="bi bi-x-lg"></i></button>
+                </div>
+                <div class="net-modal-body storage-item-body">
+                    <div class="d-flex align-items-center gap-3 flex-wrap mb-2" id="storageTransferAreas">
+                        <label class="x-small fw-bold text-uppercase text-theme-muted m-0">Areas</label>
+                        <div class="form-check form-check-inline m-0">
+                            <input class="form-check-input" type="checkbox" id="storageTransferLocal" data-transfer-area="local" checked>
+                            <label class="form-check-label small" for="storageTransferLocal">localStorage <span class="text-theme-muted" id="storageTransferLocalCount"></span></label>
+                        </div>
+                        <div class="form-check form-check-inline m-0">
+                            <input class="form-check-input" type="checkbox" id="storageTransferSession" data-transfer-area="session" checked>
+                            <label class="form-check-label small" for="storageTransferSession">sessionStorage <span class="text-theme-muted" id="storageTransferSessionCount"></span></label>
+                        </div>
+                        <div class="form-check form-check-inline m-0">
+                            <input class="form-check-input" type="checkbox" id="storageTransferCookies" data-transfer-area="cookies" checked>
+                            <label class="form-check-label small" for="storageTransferCookies">cookies <span class="text-theme-muted" id="storageTransferCookiesCount"></span></label>
+                        </div>
+                    </div>
+                    <textarea id="storageTransferText" rows="12" spellcheck="false" autocomplete="off"
+                              class="form-control form-control-sm form-control-theme font-monospace"></textarea>
+                    <div class="x-small mt-1" id="storageTransferHint"></div>
+                </div>
+                <div class="net-modal-foot d-flex justify-content-between align-items-center gap-2 flex-wrap">
+                    <div class="form-check m-0 d-none" id="storageTransferReplaceWrap">
+                        <input class="form-check-input" type="checkbox" id="storageTransferReplace">
+                        <label class="form-check-label small" for="storageTransferReplace">
+                            Empty each area first, so what is left is exactly what was copied
+                        </label>
+                    </div>
+                    <span class="d-flex gap-2 ms-auto">
+                        <button type="button" class="btn btn-sm btn-theme-secondary" id="btnStorageTransferCancel">Cancel</button>
+                        <button type="button" class="btn btn-sm btn-primary" id="btnStorageTransferGo">Copy to clipboard</button>
                     </span>
                 </div>
             </div>

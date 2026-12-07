@@ -700,7 +700,7 @@ for a couple of minutes (`CONSOLE_LOG_IDLE_MS`), keeping the most recent
 | Method | Path | Purpose |
 |---|---|---|
 | `GET` | `/instances/:id/tabs/:tabId/storage` | localStorage, sessionStorage and cookies in one read |
-| `POST` | `/instances/:id/tabs/:tabId/storage` | Write one item or cookie |
+| `POST` | `/instances/:id/tabs/:tabId/storage` | Write one item or cookie, or a whole store (`items`) |
 | `DELETE` | `/instances/:id/tabs/:tabId/storage/:area` | `?key=<name>` for one item, or `?clear=1` for the whole area |
 
 ```bash
@@ -766,6 +766,57 @@ to pick between same-named cookies on different scopes.
 A `DELETE` naming neither `key` nor `clear` is a **400**, and so is one naming
 both. A missing query parameter emptying a store is not a mistake worth
 allowing.
+
+#### Carrying a whole store to another instance
+
+Send `items` in place of `key`/`value` and the area is written in one call. This
+is what the panel's **Copy all** and **Paste all** buttons use, and it is the
+cheap way to put the same signed-in session on a dozen instances.
+
+```bash
+# take the session off one instance
+curl -H "$AUTH" $BASE/instances/$SRC/tabs/$TAB_A/storage > session.json
+
+# put it on another, exactly rather than on top of what is there
+jq '{area: "local", mode: "replace", items: .local.items}' session.json \
+  | curl -X POST -H "$AUTH" -H 'Content-Type: application/json' -d @- \
+    $BASE/instances/$DST/tabs/$TAB_B/storage
+
+jq '{area: "cookies", mode: "replace", items: .cookies.items}' session.json \
+  | curl -X POST -H "$AUTH" -H 'Content-Type: application/json' -d @- \
+    $BASE/instances/$DST/tabs/$TAB_B/storage
+# {"success":true,"area":"cookies","mode":"replace","written":7,"failed":0,"removed":2,"failures":[]}
+```
+
+`mode` is `merge` by default, which writes over the keys it names and leaves the
+rest. Prefer `replace` when moving a session: merging into a store that still
+holds another account's keys is how two sessions end up half mixed.
+
+Cookies keep the flags they arrive with rather than borrowing them from whatever
+is already there — these came from somewhere else, and their own flags are the
+ones that matter. An `httpOnly`, `Secure`, `SameSite=Lax` cookie is still all
+three on the other side; a cookie carrying `SameSite=None` is written `Secure`,
+because Chrome refuses it otherwise. Entries are accepted in this server's own
+export shape (`http_only`, `same_site`), in Chrome's protocol shape (`httpOnly`,
+`sameSite`) and in the shape cookie-export extensions use (`expirationDate`),
+because those are what is actually on somebody's clipboard.
+
+A bulk write answers **200 even when some items were refused**:
+
+```json
+{ "success": true, "area": "cookies", "mode": "merge", "written": 6, "failed": 1, "removed": 0,
+  "failures": [{ "name": "too_big", "domain": ".example.com", "path": "/", "error": "Sanitizing cookie failed" }] }
+```
+
+Six cookies that landed and one that did not is the honest answer, and it is the
+one you need: a bare error would hide the six. The body itself is checked before
+anything is written, though, so a malformed `items` array is a **400** and
+writes nothing at all rather than the valid half of it. At most 2000 items and
+16 MB per call.
+
+`localStorage` and `sessionStorage` need the tab to be **on** the origin, so a
+tab on `about:blank` answers 409. Cookies carry their own `domain` and go in
+regardless, which is how you seed a session before the first navigation.
 
 Everything here applies to the origin the tab is **currently on**. To write a
 whole session into an origin the tab is not on yet, use

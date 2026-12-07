@@ -731,6 +731,10 @@ body {
 .storage-item-body { display: block; }
 .storage-item-body textarea { resize: vertical; }
 
+/* A whole store is a lot of JSON, and the point of showing it is that it can
+   be read before it is pasted somewhere. */
+#storageTransferText { font-size: 0.78rem; line-height: 1.35; }
+
 /* --- Clipboard helper ---------------------------------------------------- */
 .control-paste-box {
     position: absolute;

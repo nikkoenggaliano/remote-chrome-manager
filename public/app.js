@@ -2313,6 +2313,7 @@ document.addEventListener('paste', (e) => {
     if (!pasteBox.classList.contains('d-none')) return;   // the box takes its own
     if (networkModalOpen) return;                         // so does the request popup
     if (storageModalOpen) return;                         // and the storage item editor
+    if (storageTransferOpen) return;                      // and the store-transfer box
     const inControl = document.activeElement === screenWrapper || screenWrapper.classList.contains('has-focus');
     if (!inControl) return;
     const text = e.clipboardData ? e.clipboardData.getData('text/plain') : '';
@@ -3367,6 +3368,7 @@ function closeStoragePanel() {
     noteDrawerChanged();
     storageOpen = false;
     closeStorageItemModal();
+    closeStorageTransfer();
     storagePanel.classList.add('d-none');
     storagePanel.classList.remove('d-flex');
     btnStorageToggle.classList.remove('active');
@@ -3706,6 +3708,365 @@ document.addEventListener('keydown', (e) => {
         e.preventDefault();
         e.stopPropagation();
         saveStorageItem();
+    }
+}, true);
+
+
+// --- Carrying a store to another instance ---------------------------------
+// Signing in once and then repeating it on every other instance is the thing
+// this removes. A session is localStorage, sessionStorage and the cookies at
+// the same time, so one copy takes all three: any one of them on its own is
+// not a session, and moving only the cookies leaves the next instance looking
+// signed in until the first API call.
+//
+// Reading the clipboard is blocked outside a secure context, which a LAN
+// dashboard on plain HTTP never is, so paste goes through a box you press
+// Cmd/Ctrl+V into - the same way the page paste works.
+
+const storageTransferModal = document.getElementById('storageTransferModal');
+const storageTransferText = document.getElementById('storageTransferText');
+const storageTransferHint = document.getElementById('storageTransferHint');
+const storageTransferBadge = document.getElementById('storageTransferBadge');
+const storageTransferTitle = document.getElementById('storageTransferTitle');
+const storageTransferOriginLabel = document.getElementById('storageTransferOrigin');
+const storageTransferReplace = document.getElementById('storageTransferReplace');
+const storageTransferReplaceWrap = document.getElementById('storageTransferReplaceWrap');
+const btnStorageTransferGo = document.getElementById('btnStorageTransferGo');
+
+const TRANSFER_AREAS = ['local', 'session', 'cookies'];
+const TRANSFER_MAX_ITEMS = 2000;
+const AREA_LABEL = { local: 'localStorage', session: 'sessionStorage', cookies: 'cookies' };
+
+let storageTransferOpen = false;
+let storageTransferMode = 'copy';
+let storageTransferOpener = null;
+let storageTransferParsed = null;   // what the pasted text currently means
+
+function transferAreaBox(area) {
+    return document.querySelector(`[data-transfer-area="${area}"]`);
+}
+function transferSelectedAreas() {
+    return TRANSFER_AREAS.filter((area) => transferAreaBox(area).checked);
+}
+
+// What a cookie needs to arrive as the same cookie somewhere else. The flags
+// are the point: a token carried over without httpOnly and Secure is a token
+// the next page can read out of JavaScript.
+function cookieForTransfer(cookie) {
+    const out = {
+        name: cookie.name,
+        value: cookie.value,
+        domain: cookie.domain,
+        path: cookie.path || '/',
+        secure: Boolean(cookie.secure),
+        http_only: Boolean(cookie.http_only),
+    };
+    if (cookie.same_site) out.same_site = cookie.same_site;
+    if (cookie.expires) out.expires = cookie.expires;
+    return out;
+}
+
+function buildTransferBundle(areas) {
+    const bundle = {
+        chrome_fleet_storage: 1,
+        origin: storageData?.origin || null,
+        url: storageData?.url || null,
+        copied_at: new Date().toISOString(),
+    };
+    for (const area of areas) {
+        bundle[area] = area === 'cookies'
+            ? storageAreaItems('cookies').map(cookieForTransfer)
+            : storageAreaItems(area).map((item) => ({ key: item.key, value: item.value }));
+    }
+    return bundle;
+}
+
+// Generous on purpose about what it will take. What is on somebody's clipboard
+// is as likely to be a bare array from a cookie extension, or a plain
+// key/value object, as it is this panel's own export, and refusing those on a
+// technicality helps nobody.
+function parseTransferText(text, currentArea) {
+    const trimmed = String(text || '').trim();
+    if (!trimmed) return { error: 'Nothing pasted yet.' };
+
+    let data;
+    try {
+        data = JSON.parse(trimmed);
+    } catch (error) {
+        return { error: `That is not JSON: ${error.message}` };
+    }
+
+    const areas = {};
+    let origin = null;
+    let shape = '';
+
+    const asItems = (list) => list.map((entry, index) => {
+        const key = entry && (entry.key ?? entry.name);
+        if (typeof key !== 'string' || !key) throw new Error(`entry ${index + 1} has no key`);
+        const value = entry.value;
+        if (typeof value === 'string') return { key, value };
+        if (value === undefined || value === null) return { key, value: '' };
+        return { key, value: typeof value === 'object' ? JSON.stringify(value) : String(value) };
+    });
+    const looksLikeCookies = (list) => list.length > 0 && list.every((entry) => entry && typeof entry === 'object'
+        && typeof entry.name === 'string'
+        && ('domain' in entry || 'http_only' in entry || 'httpOnly' in entry || 'sameSite' in entry || 'same_site' in entry));
+
+    try {
+        if (Array.isArray(data)) {
+            if (looksLikeCookies(data)) {
+                areas.cookies = data;
+                shape = 'a bare list of cookies';
+            } else {
+                areas[currentArea === 'cookies' ? 'local' : currentArea] = asItems(data);
+                shape = `a bare list, read as ${AREA_LABEL[currentArea === 'cookies' ? 'local' : currentArea]}`;
+            }
+        } else if (data && typeof data === 'object') {
+            const named = TRANSFER_AREAS.filter((area) => Array.isArray(data[area]));
+            if (named.length) {
+                origin = typeof data.origin === 'string' ? data.origin : null;
+                for (const area of named) {
+                    areas[area] = area === 'cookies' ? data[area] : asItems(data[area]);
+                }
+                shape = data.chrome_fleet_storage ? 'a store copied from this panel' : 'an object naming its areas';
+            } else {
+                // A plain {key: value} map, which is what JSON.stringify of a
+                // whole localStorage looks like.
+                const target = currentArea === 'cookies' ? 'local' : currentArea;
+                areas[target] = Object.keys(data).map((key) => ({
+                    key,
+                    value: typeof data[key] === 'string' ? data[key]
+                        : (data[key] === null || data[key] === undefined ? ''
+                            : (typeof data[key] === 'object' ? JSON.stringify(data[key]) : String(data[key]))),
+                }));
+                shape = `a plain key/value object, read as ${AREA_LABEL[target]}`;
+            }
+        } else {
+            return { error: 'That JSON is a single value, not a store.' };
+        }
+    } catch (error) {
+        return { error: `That does not read as a store: ${error.message}` };
+    }
+
+    const total = TRANSFER_AREAS.reduce((sum, area) => sum + (areas[area] ? areas[area].length : 0), 0);
+    if (!total) return { error: 'That parsed, but there is nothing in it to write.' };
+    if (total > TRANSFER_MAX_ITEMS) {
+        return { error: `That is ${total} items; ${TRANSFER_MAX_ITEMS} is the most that can go in one paste.` };
+    }
+    return { areas, origin, shape, total };
+}
+
+function renderTransferPasteState() {
+    const parsed = parseTransferText(storageTransferText.value, storageArea);
+    storageTransferParsed = parsed.error ? null : parsed;
+
+    for (const area of TRANSFER_AREAS) {
+        const found = storageTransferParsed && storageTransferParsed.areas[area];
+        const box = transferAreaBox(area);
+        box.disabled = !found;
+        box.checked = Boolean(found);
+        document.getElementById(`storageTransfer${area[0].toUpperCase()}${area.slice(1)}Count`).innerText =
+            found ? `(${found.length})` : '(—)';
+    }
+
+    btnStorageTransferGo.disabled = !storageTransferParsed;
+    if (parsed.error) {
+        storageTransferHint.className = 'x-small mt-1 text-danger';
+        storageTransferHint.innerText = parsed.error;
+        return;
+    }
+
+    const counts = TRANSFER_AREAS
+        .filter((area) => parsed.areas[area])
+        .map((area) => `${parsed.areas[area].length} ${AREA_LABEL[area]}`)
+        .join(', ');
+    const here = storageData?.origin || null;
+    // The one thing worth shouting about: storage belongs to an origin, and a
+    // token written into the wrong one is both useless and left lying there.
+    const mismatch = parsed.origin && here && parsed.origin !== here;
+    storageTransferHint.className = `x-small mt-1 ${mismatch ? 'text-warning' : 'text-theme-muted'}`;
+    storageTransferHint.innerText = mismatch
+        ? `Read ${counts} (${parsed.shape}). This was copied from ${parsed.origin}, and this tab is on ${here}. `
+          + 'Writing it here puts that session on a different site.'
+        : `Read ${counts} (${parsed.shape})${parsed.origin ? `, copied from ${parsed.origin}` : ''}.`;
+}
+
+function renderTransferCopyState() {
+    const areas = transferSelectedAreas();
+    const bundle = buildTransferBundle(areas);
+    storageTransferText.value = JSON.stringify(bundle, null, 2);
+
+    for (const area of TRANSFER_AREAS) {
+        document.getElementById(`storageTransfer${area[0].toUpperCase()}${area.slice(1)}Count`).innerText =
+            `(${storageAreaItems(area).length})`;
+    }
+    const total = areas.reduce((sum, area) => sum + storageAreaItems(area).length, 0);
+    btnStorageTransferGo.disabled = total === 0;
+    storageTransferHint.className = 'x-small mt-1 text-theme-muted';
+    storageTransferHint.innerText = total
+        ? `${total} item(s). This is the session in clear text - tokens and all - so treat what you paste it into as somewhere it belongs.`
+        : 'Nothing selected has anything in it.';
+}
+
+function openStorageTransfer(mode) {
+    if (!storageData) { showControlNotice('Nothing read yet', 'bad'); return; }
+    storageTransferMode = mode;
+    if (!storageTransferOpen) {
+        storageTransferOpener = document.activeElement;
+        storageTransferOpen = true;
+        storageTransferModal.classList.remove('d-none');
+    }
+
+    storageTransferBadge.innerText = mode;
+    storageTransferBadge.className = `badge flex-shrink-0 ${mode === 'copy' ? 'bg-info' : 'bg-warning text-dark'}`;
+    storageTransferTitle.innerText = mode === 'copy' ? 'Copy storage' : 'Paste storage into this tab';
+    storageTransferOriginLabel.innerText = storageData.origin || storageData.url || 'no origin';
+    storageTransferText.readOnly = mode === 'copy';
+    storageTransferReplaceWrap.classList.toggle('d-none', mode === 'copy');
+    btnStorageTransferGo.innerText = mode === 'copy' ? 'Copy to clipboard' : 'Write into this tab';
+    btnStorageTransferGo.className = `btn btn-sm ${mode === 'copy' ? 'btn-primary' : 'btn-warning'}`;
+
+    for (const area of TRANSFER_AREAS) transferAreaBox(area).disabled = mode === 'paste';
+
+    if (mode === 'copy') {
+        for (const area of TRANSFER_AREAS) transferAreaBox(area).checked = true;
+        renderTransferCopyState();
+        storageTransferText.focus({ preventScroll: true });
+        storageTransferText.select();
+    } else {
+        storageTransferText.value = '';
+        storageTransferParsed = null;
+        storageTransferReplace.checked = false;
+        renderTransferPasteState();
+        storageTransferHint.className = 'x-small mt-1 text-theme-muted';
+        storageTransferHint.innerText = 'Press Cmd/Ctrl+V here. A dashboard on plain HTTP cannot read your clipboard on its own.';
+        storageTransferText.focus({ preventScroll: true });
+    }
+}
+
+function closeStorageTransfer() {
+    if (!storageTransferOpen) {
+        storageTransferModal.classList.add('d-none');
+        return;
+    }
+    storageTransferOpen = false;
+    storageTransferParsed = null;
+    storageTransferText.value = '';
+    storageTransferModal.classList.add('d-none');
+
+    const opener = storageTransferOpener;
+    storageTransferOpener = null;
+    if (opener && opener.isConnected && typeof opener.focus === 'function') {
+        try { opener.focus({ preventScroll: true }); } catch (error) { /* gone */ }
+    }
+}
+
+async function runStorageTransfer() {
+    if (storageTransferMode === 'copy') {
+        const ok = await writeClipboardText(storageTransferText.value);
+        showControlNotice(ok
+            ? `Copied ${transferSelectedAreas().map((area) => AREA_LABEL[area]).join(', ')} — paste it into another instance`
+            : 'Your browser blocked the clipboard; the text is selected, press Cmd/Ctrl+C', ok ? 'good' : 'bad');
+        if (ok) closeStorageTransfer();
+        else storageTransferText.select();
+        return;
+    }
+
+    if (!storageTransferParsed || !storageInstanceId || !storageTabId) return;
+    const chosen = transferSelectedAreas().filter((area) => storageTransferParsed.areas[area]);
+    if (!chosen.length) { showControlNotice('Nothing selected to write', 'bad'); return; }
+
+    const replace = storageTransferReplace.checked;
+    const here = storageData?.origin || null;
+    const from = storageTransferParsed.origin;
+    const lines = chosen.map((area) => {
+        const incoming = storageTransferParsed.areas[area].length;
+        const existing = storageAreaItems(area).length;
+        return `<li><strong>${escapeHtml(AREA_LABEL[area])}</strong>: writes ${incoming} item(s)`
+            + (replace ? `, after removing the ${existing} already there` : `, leaving the other ${existing} alone`)
+            + '</li>';
+    }).join('');
+
+    const ok = await confirmAction({
+        title: replace ? 'Replace these stores?' : 'Write these stores in?',
+        messageHtml: `Into <strong>${escapeHtml(here || 'this tab')}</strong> in the live browser:<ul class="mb-2">${lines}</ul>`
+            + (from && here && from !== here
+                ? `<div class="text-warning">This was copied from <strong>${escapeHtml(from)}</strong>, which is not this origin. `
+                  + 'Cookies keep the domain they were copied with; the storage items land here.</div>'
+                : '')
+            + '<div class="text-theme-muted">The page does not reload, so anything it read at startup keeps the old value until it does.</div>',
+        confirmLabel: replace ? 'Replace' : 'Write',
+    });
+    if (!ok) return;
+
+    btnStorageTransferGo.disabled = true;
+    const done = [];
+    const problems = [];
+    for (const area of chosen) {
+        try {
+            const res = await fetchJsonOrThrow(`/api/instances/${storageInstanceId}/tabs/${storageTabId}/storage`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ area, items: storageTransferParsed.areas[area], mode: replace ? 'replace' : 'merge' }),
+            });
+            done.push(`${res.written} ${AREA_LABEL[area]}`);
+            // Partly written is still written, and which ones were refused is
+            // the part worth knowing.
+            if (res.failed) {
+                problems.push(`${res.failed} ${AREA_LABEL[area]} refused (${res.failures.map((f) => f.name || f.key).join(', ')})`);
+            }
+        } catch (error) {
+            problems.push(`${AREA_LABEL[area]}: ${error.message}`);
+        }
+    }
+    btnStorageTransferGo.disabled = false;
+
+    if (done.length) {
+        closeStorageTransfer();
+        showControlNotice(`Wrote ${done.join(', ')}${problems.length ? ` — ${problems.join('; ')}` : ''}`,
+            problems.length ? 'bad' : 'good');
+    } else {
+        showControlNotice(problems.join('; ') || 'Nothing was written', 'bad');
+    }
+    loadStorage();
+}
+
+document.getElementById('btnStorageCopyAll').addEventListener('click', () => openStorageTransfer('copy'));
+document.getElementById('btnStoragePasteAll').addEventListener('click', () => openStorageTransfer('paste'));
+document.getElementById('btnStorageTransferGo').addEventListener('click', () => runStorageTransfer());
+document.getElementById('btnStorageTransferCancel').addEventListener('click', () => closeStorageTransfer());
+document.getElementById('btnStorageTransferClose').addEventListener('click', () => closeStorageTransfer());
+storageTransferModal.addEventListener('click', (e) => {
+    if (e.target.hasAttribute('data-transfer-dismiss')) closeStorageTransfer();
+});
+document.querySelectorAll('[data-transfer-area]').forEach((box) => {
+    box.addEventListener('change', () => {
+        if (storageTransferMode === 'copy') renderTransferCopyState();
+    });
+});
+storageTransferText.addEventListener('input', () => {
+    if (storageTransferMode === 'paste') renderTransferPasteState();
+});
+// A paste lands in the box as text; reading what it means has to wait for the
+// box to actually hold it.
+storageTransferText.addEventListener('paste', () => {
+    if (storageTransferMode === 'paste') setTimeout(() => renderTransferPasteState(), 0);
+});
+
+// Capture phase, like the other sheets inside #controlModal: a bubbling Escape
+// would close the control view behind this instead of this.
+document.addEventListener('keydown', (e) => {
+    if (!storageTransferOpen) return;
+    if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        closeStorageTransfer();
+        return;
+    }
+    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+        e.preventDefault();
+        e.stopPropagation();
+        runStorageTransfer();
     }
 }, true);
 

@@ -1422,13 +1422,87 @@ async function handleGetStorage(req, res) {
   }
 }
 
+// A paste is a whole store, so the limits are on the set rather than on one
+// value: enough to carry any real session, small enough that a bad paste
+// cannot tie the browser up writing for minutes.
+const STORAGE_BULK_MAX_ITEMS = 2000;
+const STORAGE_BULK_MAX_BYTES = 16 * 1024 * 1024;
+
+function storageModeFromParams(value) {
+  const mode = normalizeString(value).toLowerCase() || 'merge';
+  if (!['merge', 'replace'].includes(mode)) {
+    throw createHttpError(400, '"mode" must be "merge" or "replace"');
+  }
+  return mode;
+}
+
+// Items come from somebody's clipboard, so every one of them is checked before
+// anything is written: a set that is half-written is worse than one refused.
+function storageItemsFromBody(area, raw) {
+  if (!Array.isArray(raw)) {
+    throw createHttpError(400, '"items" must be an array');
+  }
+  if (raw.length > STORAGE_BULK_MAX_ITEMS) {
+    throw createHttpError(400, `That is ${raw.length} items; the limit is ${STORAGE_BULK_MAX_ITEMS}`);
+  }
+
+  let bytes = 0;
+  const items = raw.map((item, index) => {
+    if (!item || typeof item !== 'object') {
+      throw createHttpError(400, `items[${index}] is not an object`);
+    }
+    if (area === 'cookies') {
+      if (typeof item.name !== 'string' || item.name === '') {
+        throw createHttpError(400, `items[${index}] has no "name"`);
+      }
+      bytes += Buffer.byteLength(`${item.name}${item.value ?? ''}`, 'utf8');
+      return item;
+    }
+    const key = item.key ?? item.name;
+    if (typeof key !== 'string' || key === '') {
+      throw createHttpError(400, `items[${index}] has no "key"`);
+    }
+    if (typeof item.value !== 'string') {
+      throw createHttpError(400, `items[${index}] ("${key}") has no string "value"`);
+    }
+    bytes += Buffer.byteLength(`${key}${item.value}`, 'utf8');
+    return { key, value: item.value };
+  });
+
+  if (bytes > STORAGE_BULK_MAX_BYTES) {
+    throw createHttpError(400, `That is ${Math.round(bytes / 1024)} KB of items; the limit is ${STORAGE_BULK_MAX_BYTES / 1024 / 1024} MB`);
+  }
+  return items;
+}
+
 async function handleSetStorage(req, res) {
   const instance = getInstanceByIdOrThrow(req.params.id);
   const body = req.body || {};
   const area = storageAreaFromParams(body.area);
+
+  // A whole store in one call: this is how a session is carried from one
+  // instance to another, and one request per key would leave a half-moved
+  // session behind the first failure.
+  if (body.items !== undefined) {
+    const mode = storageModeFromParams(body.mode);
+    const items = storageItemsFromBody(area, body.items);
+    try {
+      const result = area === 'cookies'
+        ? await cdpClient.cookieWriteMany(instance.host, instance.port, req.params.tabId, { cookies: items, mode })
+        : await cdpClient.storageWriteMany(instance.host, instance.port, req.params.tabId, { area, items, mode });
+      // 200 even when some items were refused. Which ones, and why, is in
+      // `failures`: the caller needs to know a session moved all but one
+      // cookie, and a bare error would hide the ones that did land.
+      res.json({ success: true, ...result });
+    } catch (error) {
+      rethrowStorageError(error);
+    }
+    return;
+  }
+
   const key = body.key ?? body.name;
   if (typeof key !== 'string' || key === '') {
-    throw createHttpError(400, 'Send the item name as "key"');
+    throw createHttpError(400, 'Send the item name as "key", or a whole store as "items"');
   }
   if (typeof body.value !== 'string') {
     throw createHttpError(400, '"value" is required and must be a string');
