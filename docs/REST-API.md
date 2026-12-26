@@ -167,9 +167,9 @@ curl -X POST -H "$AUTH" -H 'Content-Type: application/json' \
 | `name` | yes | Unique; also the profile directory name |
 | `type` | yes | `local` (this host launches it) or `external` (already running elsewhere) |
 | `host` | yes | `0.0.0.0` to listen on every interface |
-| `port` | yes | CDP debug port; must be free and unique across instances |
+| `port` | yes | CDP debug port; must be free, and used by no other instance as debug *or* forward port |
 | `launch_mode` | no | `chrome_headless` (default), `xvfb`, `gui`, or `external` |
-| `forward_port` + `use_socat` | no | Publish the CDP port through socat |
+| `forward_port` + `use_socat` | no | Publish the CDP port through socat; the number follows the same rule as `port` |
 | `profile_dir` | no | Absolute path; defaults to `<profiles_dir>/<name>` |
 | `notes` | no | Free text |
 | `chrome_flags` | no | Extra switches for this browser, applied on its next start |

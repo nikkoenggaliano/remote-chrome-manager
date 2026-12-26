@@ -641,25 +641,32 @@ function getInstanceByIdOrThrow(id) {
 
 function ensureInstanceUniqueness(instance, excludeId = null) {
   const excludedId = excludeId ? Number(excludeId) : -1;
-  const existing = db.prepare(`
-    SELECT * FROM instances
-    WHERE id != ?
-      AND (
-        name = ?
-        OR port = ?
-        OR (? IS NOT NULL AND forward_port = ?)
-      )
-    LIMIT 1
-  `).get(excludedId, instance.name, instance.port, instance.forward_port, instance.forward_port);
 
-  if (!existing) return;
+  const sameName = db
+    .prepare('SELECT id FROM instances WHERE id != ? AND name = ? LIMIT 1')
+    .get(excludedId, instance.name);
+  if (sameName) throw createHttpError(400, 'Name is already in use.');
 
-  let field = 'Field';
-  if (existing.name === instance.name) field = 'Name';
-  else if (existing.port === instance.port) field = 'Debug Port';
-  else if (instance.forward_port !== null && existing.forward_port === instance.forward_port) field = 'Forward Port';
+  // Only one process can listen on a number, whichever role that number plays.
+  // Checking debug against debug and forward against forward let one instance's
+  // forward sit on another instance's debug port; whenever either was stopped,
+  // the launcher's port sweep killed the other one's listener - a browser that
+  // kept running but could no longer be reached through its published port.
+  const claims = [
+    ['Debug Port', instance.port],
+    ['Forward Port', instance.forward_port],
+  ].filter(([, value]) => value !== null && value !== undefined && value !== '');
 
-  throw createHttpError(400, `${field} is already in use.`);
+  for (const [field, value] of claims) {
+    const taken = db.prepare(`
+      SELECT id, name, port, forward_port FROM instances
+      WHERE id != ? AND (port = ? OR forward_port = ?)
+      LIMIT 1
+    `).get(excludedId, value, value);
+    if (!taken) continue;
+    const role = Number(taken.port) === Number(value) ? 'debug port' : 'forward port';
+    throw createHttpError(400, `${field} ${value} is already the ${role} of "${taken.name}".`);
+  }
 }
 
 // --- Dependency Check ---
