@@ -112,13 +112,13 @@ Launch a browser, open a page, read back what it actually rendered:
 BASE=http://127.0.0.1:3000/rest
 AUTH="X-API-Key: your-key-here"
 
-# 1. Create an instance (headless, CDP on port 9222)
+# 1. Create a headless instance and launch it, port allocated by the server
 ID=$(curl -s -H "$AUTH" -H 'Content-Type: application/json' \
-  -d '{"name":"scraper-1","type":"local","host":"0.0.0.0","port":9222,"launch_mode":"chrome_headless"}' \
+  -d '{"name":"scraper-1","start":true}' \
   $BASE/instances | jq -r '.id')
 
-# 2. Start Chrome
-curl -s -X POST -H "$AUTH" $BASE/instances/$ID/start
+# 2. (Already running. To start one created without "start": true)
+#    curl -s -X POST -H "$AUTH" $BASE/instances/$ID/start
 
 # 3. Open a tab on a URL
 TAB=$(curl -s -X POST -H "$AUTH" -H 'Content-Type: application/json' \
@@ -150,32 +150,106 @@ curl -s -X POST -H "$AUTH" $BASE/instances/$ID/stop
 
 ### Create
 
+`name` is the only field you have to send. Everything else has a default, and
+the ports are allocated for you:
+
 ```bash
 curl -X POST -H "$AUTH" -H 'Content-Type: application/json' \
-  -d '{
-        "name": "scraper-1",
-        "type": "local",
-        "host": "0.0.0.0",
-        "port": 9222,
-        "launch_mode": "chrome_headless"
-      }' \
+  -d '{"name": "scraper-1"}' \
   $BASE/instances
 ```
 
 | Field | Required | Notes |
 |---|---|---|
 | `name` | yes | Unique; also the profile directory name |
-| `type` | yes | `local` (this host launches it) or `external` (already running elsewhere) |
-| `host` | yes | `0.0.0.0` to listen on every interface |
-| `port` | yes | CDP debug port; must be free, and used by no other instance as debug *or* forward port |
+| `type` | no | `local` (default; this host launches it) or `external` (already running elsewhere) |
+| `host` | no | Defaults to `127.0.0.1`; `0.0.0.0` to listen on every interface |
+| `port` | no | CDP debug port. Left out, the server takes the first number from 9222 up that no instance claims and nothing on the machine is listening on. Required for `external`, which is someone else's browser |
 | `launch_mode` | no | `chrome_headless` (default), `xvfb`, `gui`, or `external` |
-| `forward_port` + `use_socat` | no | Publish the CDP port through socat; the number follows the same rule as `port` |
+| `forward_port` + `use_socat` | no | Publish the CDP port through socat. With `use_socat: true` and no number, one is allocated too — next to the debug port when that is free |
+| `start` | no | `true` creates **and** launches in one call (see below) |
 | `profile_dir` | no | Absolute path; defaults to `<profiles_dir>/<name>` |
 | `notes` | no | Free text |
 | `chrome_flags` | no | Extra switches for this browser, applied on its next start |
+| `flag_presets` | no | Named switch bundles, expanded into `chrome_flags` at save time |
 
 > **Launch mode matters.** `gui` and `xvfb` drive a real browser window; native
 > headless does not. See *Tab lifecycle* below.
+
+Override the allocation base with `CHROME_MANAGER_PORT_BASE` in the server's
+environment, and read the value back from `GET /capabilities`.
+
+### Create and start in one call
+
+```bash
+curl -X POST -H "$AUTH" -H 'Content-Type: application/json' \
+  -d '{"name": "scraper-1", "start": true}' \
+  $BASE/instances
+```
+
+The response is `201` either way and always carries the instance. With
+`start: true` it also carries `started`, and `start_error` when the browser did
+not come up:
+
+```json
+{
+  "id": 7,
+  "started": false,
+  "start_error": "GUI mode requires DISPLAY or WAYLAND_DISPLAY on Linux. Choose \"Headless via Xvfb\" or \"Native Chrome Headless\" instead.",
+  "instance": { "id": 7, "status": "stopped", "...": "..." }
+}
+```
+
+A failed start leaves the instance in place, stopped. That is deliberate: the
+reason is in its own `manager.log`, which `GET /instances/:id/logs` will show
+you, and deleting the row would throw the evidence away with it.
+
+Once it is running, `instance.debug_endpoints` lists the CDP URLs to attach to,
+so a client needs no second request to find out where the browser is.
+
+### Flag presets
+
+Some switches are only right for one launch mode on one platform, which makes
+them awkward to hardcode in a client. `flag_presets` names a bundle and the
+server expands it for the instance you are creating:
+
+```bash
+curl -X POST -H "$AUTH" -H 'Content-Type: application/json' \
+  -d '{"name": "gl-1", "launch_mode": "xvfb", "flag_presets": ["webgl"], "start": true}' \
+  $BASE/instances
+```
+
+| Preset | What it is for |
+|---|---|
+| `webgl` | WebGL that works in this launch mode, on this platform |
+| `webgl_swiftshader` | WebGL on SwiftShader: identical renderer string everywhere, roughly half the capture rate, and the string says SwiftShader |
+| `no_gpu` | `--disable-gpu`. Lightest, and WebGL is unavailable |
+
+`GET /capabilities` lists them with the exact switches each expands to on this
+machine. On Linux, `webgl` differs by mode, because the plain ANGLE/GL path
+needs an X server to bind to and native headless has none:
+
+| Mode | Expands to | Renderer you get |
+|---|---|---|
+| `chrome_headless` | `--ignore-gpu-blocklist --use-angle=vulkan --enable-features=Vulkan` | `ANGLE (Mesa, Vulkan 1.4.354 (llvmpipe), llvmpipe)` |
+| `xvfb`, `gui` | `--ignore-gpu-blocklist --use-gl=angle --use-angle=gl` | `ANGLE (Mesa, llvmpipe, OpenGL 4.6)` |
+
+On macOS the same preset expands to `--ignore-gpu-blocklist --use-angle=metal`,
+because headless Chrome there already renders WebGL on the real GPU and the
+Linux bundle would remove WebGL rather than provide it.
+
+**Why a preset is needed at all:** Chrome used to fall back to software WebGL by
+itself. That fallback was deprecated in Chrome 130 and its removal has been
+rolling out since 139, so on a machine with no usable GPU there is now no WebGL
+at all unless a stack is named — in native headless *and* under Xvfb. Measured
+on Chrome 159 with no graphics flags, `canvas.getContext('webgl')` returns
+`null` in both modes.
+
+Presets are shorthand, not stored state: the expansion lands in `chrome_flags`,
+so the response and the dashboard show exactly what the browser will be launched
+with, and you can edit it afterwards like any other switch. Switches you send
+yourself in the same request stay in front and win, per switch name — a preset
+never silently overrides something you typed.
 
 ### Extra Chrome switches
 

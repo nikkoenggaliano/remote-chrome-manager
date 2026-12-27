@@ -24,7 +24,10 @@ const { parseSessionFiles, parseCookieMirrors } = require('./lib/session-import'
 const networkRecorder = require('./lib/network-recorder');
 const consoleRecorder = require('./lib/console-recorder');
 const devicePresets = require('./lib/device-presets');
-const { parseChromeFlags, readStoredFlags, serializeFlags } = require('./lib/chrome-flags');
+const {
+  parseChromeFlags, readStoredFlags, serializeFlags,
+  parseFlagPresets, expandFlagPresets, describeFlagPresets,
+} = require('./lib/chrome-flags');
 const { runChecks } = require('./lib/dep-check');
 const { buildOpenApiSpec, documentedRoutes } = require('./lib/openapi');
 const { createCdpHttpProxy, attachCdpWebSocketProxy } = require('./lib/cdp-proxy');
@@ -497,6 +500,99 @@ function parseLaunchMode(value, fieldName = 'launch_mode') {
   throw createHttpError(400, `Invalid value for "${fieldName}"`);
 }
 
+// Where automatic port allocation starts looking. 9222 is Chrome's own default
+// debug port, so a fleet that never names a port still reads like one.
+const PORT_BASE = (() => {
+  const configured = Number(process.env.CHROME_MANAGER_PORT_BASE);
+  return Number.isInteger(configured) && configured > 0 && configured < 65535 ? configured : 9222;
+})();
+
+// Every port already spoken for by an instance, in either role. One number has
+// one owner, so a candidate has to clear both columns.
+function claimedPorts(excludeId = null) {
+  const rows = db.prepare('SELECT port, forward_port FROM instances WHERE id != ?').all(Number(excludeId) || -1);
+  const used = new Set();
+  for (const row of rows) {
+    if (row.port) used.add(Number(row.port));
+    if (row.forward_port) used.add(Number(row.forward_port));
+  }
+  return used;
+}
+
+// Everything listening on this machine, in one call. Allocation walks a range,
+// and asking lsof per candidate costs tens of milliseconds each; asking once
+// costs that in total. Something outside the fleet may hold a port, so the DB
+// alone is not enough to call a number free.
+//
+// Asynchronously, because execSync blocks the whole event loop and this server
+// has already been bitten by that: a stalled loop makes the liveness probes
+// fire late and the watchdog can kill a healthy browser.
+function runText(command, args) {
+  return new Promise((resolve) => {
+    execFile(command, args, { timeout: 5000 }, (error, stdout) => resolve(error ? '' : String(stdout)));
+  });
+}
+
+async function listeningPorts() {
+  const ports = new Set();
+  const harvest = (text) => {
+    for (const match of String(text).matchAll(/[:.](\d{2,5})\b/g)) {
+      const port = Number(match[1]);
+      if (port > 0 && port < 65536) ports.add(port);
+    }
+  };
+  harvest(await runText('lsof', ['-nP', '-iTCP', '-sTCP:LISTEN', '-Fn']));
+  if (!ports.size) {
+    // No lsof, or it refused: ss on Linux, netstat as the last resort. If none
+    // of them answers, the uniqueness check still guards the fleet's own ports
+    // and the launcher still refuses to start on a busy one.
+    harvest(await runText('ss', ['-ltnH']));
+    if (!ports.size) harvest(await runText('netstat', ['-ltn']));
+  }
+  return ports;
+}
+
+// First number at or above `startAt` that no instance claims and nothing is
+// listening on. Mutates `taken` so successive calls cannot hand out the same
+// port twice within one request.
+function allocatePort(startAt, taken, listening) {
+  for (let port = Math.max(1024, Number(startAt) || PORT_BASE); port <= 65535; port += 1) {
+    if (taken.has(port) || listening.has(port)) continue;
+    taken.add(port);
+    return port;
+  }
+  throw createHttpError(409, 'No free port available');
+}
+
+// Fill in the ports the caller left out. Only for creation: an update that
+// omits a port means "leave it alone", which is a different thing entirely.
+async function assignCreatePorts(payload) {
+  const needsPort = !payload.port;
+  const needsForward = payload.use_socat && !payload.forward_port;
+  if (!needsPort && !needsForward) return payload;
+
+  const taken = claimedPorts();
+  const listening = await listeningPorts();
+  if (payload.port) taken.add(Number(payload.port));
+  if (payload.forward_port) taken.add(Number(payload.forward_port));
+
+  if (needsPort) payload.port = allocatePort(PORT_BASE, taken, listening);
+  // Next to the debug port when that number happens to be free, so the pairing
+  // still reads naturally in the dashboard; anywhere free above it otherwise.
+  if (needsForward) payload.forward_port = allocatePort(Number(payload.port) + 1, taken, listening);
+  return payload;
+}
+
+// Presets are shorthand, not state: they expand into plain switches at save
+// time, so what the browser will be launched with is visible in chrome_flags
+// and editable in the UI afterwards. Explicit switches are listed first and so
+// survive the de-duplication in parseChromeFlags, which keeps the first of a
+// repeated switch; a preset never silently overrides something you typed.
+function mergePresetFlags(explicitFlags, presetNames, launchMode) {
+  if (!presetNames || !presetNames.length) return explicitFlags;
+  return parseChromeFlags([...(explicitFlags || []), ...expandFlagPresets(presetNames, launchMode)]);
+}
+
 function parsePort(value, fieldName, { allowNull = false } = {}) {
   if (allowNull && (value === null || value === undefined || value === '')) {
     return null;
@@ -523,7 +619,9 @@ function validateInstancePayload(payload, { partial = false } = {}) {
   }
 
   if (!partial || Object.prototype.hasOwnProperty.call(payload, 'type')) {
-    const type = normalizeString(payload.type).toLowerCase();
+    // A browser this server launches itself is the overwhelmingly common case,
+    // so creating one should not require saying so.
+    const type = normalizeString(payload.type || (partial ? '' : 'local')).toLowerCase();
     if (!['local', 'external'].includes(type)) {
       throw createHttpError(400, 'Instance type must be "local" or "external"');
     }
@@ -531,13 +629,26 @@ function validateInstancePayload(payload, { partial = false } = {}) {
   }
 
   if (!partial || Object.prototype.hasOwnProperty.call(payload, 'host')) {
-    const host = normalizeString(payload.host);
+    // Only an external instance really needs an address: for a local one this
+    // is the interface its debug port is published on, and loopback is both the
+    // safe default and what the dashboard itself fills in.
+    const host = normalizeString(payload.host) || (partial ? '' : '127.0.0.1');
     if (!host) throw createHttpError(400, 'Host is required');
     result.host = host;
   }
 
   if (!partial || Object.prototype.hasOwnProperty.call(payload, 'port')) {
-    result.port = parsePort(payload.port, 'port');
+    const portGiven = payload.port !== null && payload.port !== undefined && payload.port !== '';
+    if (!portGiven && !partial) {
+      // Left out on creation: allocated later, once the whole payload is known.
+      // External instances are someone else's browser, so there is no port to
+      // hand out - the caller has to say which one to attach to.
+      if (result.type === 'external') {
+        throw createHttpError(400, 'port is required for an external instance');
+      }
+    } else {
+      result.port = parsePort(payload.port, 'port');
+    }
   }
 
   if (!partial || Object.prototype.hasOwnProperty.call(payload, 'forward_port')) {
@@ -568,6 +679,17 @@ function validateInstancePayload(payload, { partial = false } = {}) {
   if (!partial || Object.prototype.hasOwnProperty.call(payload, 'notes')) {
     const notes = typeof payload.notes === 'string' ? payload.notes.trim() : '';
     result.notes = notes || null;
+  }
+
+  if (Object.prototype.hasOwnProperty.call(payload, 'flag_presets')) {
+    try {
+      // Validated here, expanded by the handler: the expansion depends on the
+      // launch mode, which is only settled once defaults have been applied, but
+      // a misspelled preset should be refused while the caller is looking.
+      result.flag_presets = parseFlagPresets(payload.flag_presets);
+    } catch (error) {
+      throw createHttpError(400, error.message);
+    }
   }
 
   if (!partial || Object.prototype.hasOwnProperty.call(payload, 'chrome_flags')) {
@@ -719,6 +841,12 @@ async function handleGetCapabilities(req, res) {
   res.json({
     platform,
     xvfb_supported: !['darwin', 'win32'].includes(platform),
+    port_base: PORT_BASE,
+    // Discoverable rather than documented-only: a client that wants WebGL
+    // should not have to hardcode which switches this platform needs, and the
+    // answer differs per platform - on macOS the Linux bundle would remove
+    // WebGL rather than provide it.
+    flag_presets: describeFlagPresets(platform),
   });
 }
 
@@ -834,7 +962,11 @@ async function handleGetInstance(req, res) {
 }
 
 async function handleCreateInstance(req, res) {
-  const payload = applyInstanceDefaults(validateInstancePayload(req.body, { partial: false }));
+  const startRequested = parseBoolean(req.body && req.body.start !== undefined ? req.body.start : false, 'start');
+  // Ports before defaults: the forward port is derived from the debug port, so
+  // the defaults have to see the real number rather than a placeholder.
+  const payload = applyInstanceDefaults(await assignCreatePorts(validateInstancePayload(req.body, { partial: false })));
+  payload.chrome_flags = mergePresetFlags(payload.chrome_flags, payload.flag_presets, payload.launch_mode);
   ensureInstanceUniqueness(payload);
 
   const info = db.prepare(`
@@ -856,7 +988,32 @@ async function handleCreateInstance(req, res) {
 
   const instance = getInstanceByIdOrThrow(info.lastInsertRowid);
   broadcastUpdate();
-  res.status(201).json({ id: info.lastInsertRowid, instance: serializeInstance(instance) });
+
+  if (!startRequested) {
+    res.status(201).json({ id: instance.id, instance: serializeInstance(instance) });
+    return;
+  }
+
+  try {
+    await chromeManager.spawnInstance(instance.id);
+  } catch (error) {
+    // The row stays. The instance does exist, it just did not come up, and its
+    // own manager.log is the only place that says why - deleting it here would
+    // throw that away along with the evidence.
+    broadcastUpdate();
+    res.status(201).json({
+      id: instance.id,
+      instance: serializeInstance(getInstanceByIdOrThrow(instance.id)),
+      started: false,
+      start_error: error.message,
+    });
+    return;
+  }
+
+  const started = getInstanceByIdOrThrow(instance.id);
+  await refreshTabCounts([started]);
+  broadcastUpdate();
+  res.status(201).json({ id: started.id, instance: serializeInstance(started), started: true });
 }
 
 async function handleUpdateInstance(req, res) {
@@ -874,6 +1031,19 @@ async function handleUpdateInstance(req, res) {
   ensureInstanceUniqueness(next, current.id);
 
   const normalizedUpdates = { ...updates };
+
+  // flag_presets is shorthand, not a column: expand it against the launch mode
+  // this update lands on and fold the result into chrome_flags. Switches the
+  // caller sent in the same request stay in front, so they keep winning.
+  if (normalizedUpdates.flag_presets) {
+    const presetNames = normalizedUpdates.flag_presets;
+    delete normalizedUpdates.flag_presets;
+    const explicit = Object.prototype.hasOwnProperty.call(updates, 'chrome_flags')
+      ? updates.chrome_flags
+      : readStoredFlags(current.chrome_flags);
+    normalizedUpdates.chrome_flags = mergePresetFlags(explicit, presetNames, next.launch_mode);
+  }
+
   if (
     Object.prototype.hasOwnProperty.call(normalizedUpdates, 'launch_mode') ||
     Object.prototype.hasOwnProperty.call(updates, 'use_xvfb') ||
