@@ -166,7 +166,8 @@ curl -X POST -H "$AUTH" -H 'Content-Type: application/json' \
 | `host` | no | Defaults to `127.0.0.1`; `0.0.0.0` to listen on every interface |
 | `port` | no | CDP debug port. Left out, the server takes the first number from 9222 up that no instance claims and nothing on the machine is listening on. Required for `external`, which is someone else's browser |
 | `launch_mode` | no | `chrome_headless` (default), `xvfb`, `gui`, or `external` |
-| `forward_port` + `use_socat` | no | Publish the CDP port through socat. With `use_socat: true` and no number, one is allocated too — next to the debug port when that is free |
+| `use_socat` | no | `false` by default. `true` publishes the CDP port through socat, so other machines can reach it (see below) |
+| `forward_port` | no | The published number. Left out with `use_socat: true`, it is allocated too — next to the debug port when that number is free |
 | `start` | no | `true` creates **and** launches in one call (see below) |
 | `profile_dir` | no | Absolute path; defaults to `<profiles_dir>/<name>` |
 | `notes` | no | Free text |
@@ -178,6 +179,34 @@ curl -X POST -H "$AUTH" -H 'Content-Type: application/json' \
 
 Override the allocation base with `CHROME_MANAGER_PORT_BASE` in the server's
 environment, and read the value back from `GET /capabilities`.
+
+### Publishing the port
+
+Chrome is always launched listening on `127.0.0.1` only. `use_socat` decides
+whether a forwarder publishes it on `host`, and it is **off** unless you ask:
+
+```bash
+# off (the default) - reachable from this machine alone
+-d '{"name": "solo-1"}'
+
+# on, number allocated for you
+-d '{"name": "fwd-1", "use_socat": true}'          # -> port 9235, forward_port 9236
+
+# on, your own number
+-d '{"name": "fwd-2", "use_socat": true, "forward_port": 9500}'
+```
+
+With `start: true` the forwarder comes up in the same call, and
+`instance.debug_endpoints` already carries the reachable URL.
+
+Two things to know:
+
+- **`use_socat: false` clears `forward_port`.** Sending a number alongside it
+  drops the number without an error, so it cannot be parked for later.
+- **Toggling it on a running instance needs a restart.** The forwarder is
+  spawned with the browser and killed with it, so `PATCH {"use_socat": true}`
+  returns `200` and fills `forward_port` in, but the port stays closed until
+  that instance is stopped and started again.
 
 ### Create and start in one call
 
